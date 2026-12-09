@@ -1,4 +1,4 @@
-n# Changelog
+# Changelog
 
 ## 0.2.0
 
