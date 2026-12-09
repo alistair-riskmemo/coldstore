@@ -71,8 +71,10 @@ for (var doc in snapshot.docs) {
 }
 
 // Using queries
+// A filtered query needs a cacheKey (Firestore queries don't expose a path)
 final activeUsers = await coldStore.getCollection(
-  usersRef.where('active', isEqualTo: true)
+  usersRef.where('active', isEqualTo: true),
+  cacheKey: usersRef.path,
 );
 
 // Watch collections for changes
@@ -131,14 +133,16 @@ for (var doc in snapshot.docs) {
 
 // Using queries
 final activeUsers = await coldStore.getCollection(
-  collectionRef.where('active', isEqualTo: true)
+  collectionRef.where('active', isEqualTo: true),
+  cacheKey: collectionRef.path,
 );
 
 final recentUsers = await coldStore.getCollection(
   collectionRef
     .where('lastActive', isGreaterThan: Timestamp.now())
     .orderBy('lastActive', descending: true)
-    .limit(10)
+    .limit(10),
+  cacheKey: collectionRef.path,
 );
 ```
 
@@ -177,7 +181,7 @@ await coldStore.watchCollection(collectionRef);
 
 // With query
 final activeUsersQuery = collectionRef.where('active', isEqualTo: true);
-await coldStore.watchCollection(activeUsersQuery);
+await coldStore.watchCollection(activeUsersQuery, cacheKey: collectionRef.path);
 
 // Stop watching when no longer needed
 await coldStore.unwatchCollection(collectionRef);

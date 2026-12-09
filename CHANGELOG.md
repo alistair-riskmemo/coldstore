@@ -1,5 +1,32 @@
 n# Changelog
 
+## 0.2.0
+
+### Changed
+
+- Collection files are encoded and decoded on a background isolate, so
+  large collections no longer freeze the UI when read or saved.
+- Collection saves are delayed by `collectionSaveDelay` (default 2 seconds)
+  and batched, so a burst of changes, or the cache and server snapshots that
+  arrive together on first watch, write the file once.
+- `dispose()` writes any queued collection saves; `clear(null)` drops them.
+
+### Added
+
+- `getCollection`, `watchCollection` and `unwatchCollection` take a
+  `cacheKey` (usually the collection path) for filtered queries. Firestore's
+  `Query` doesn't expose its path, so filtered queries previously threw
+  `NoSuchMethodError`; without a `cacheKey` they now throw a clear
+  `ArgumentError`. Plain `CollectionReference`s don't need one.
+
+### Fixed
+
+- Query cache keys are now stable. They were built from the parameters'
+  `hashCode`, which differs for every query object, so each call with a new
+  query opened another listener and each app launch wrote a new file.
+  Existing cache files for filtered queries are not read again after
+  upgrading; they are removed by `clear(null)` or the cache size limit.
+
 ## 0.1.1 - 2025-07-30
 
 ### Changed

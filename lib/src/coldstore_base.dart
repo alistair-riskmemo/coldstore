@@ -5,6 +5,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
 
+import 'background_json.dart';
+
 /// Represents a cached Firestore document, mirroring the DocumentSnapshot interface.
 class ColdStoreDocument {
   /// The document's ID (the last component of the path).
@@ -112,6 +114,16 @@ class ColdStore {
   /// Map of file paths to their sizes for cache management
   final Map<String, int> _fileSizes = {};
 
+  /// How long a collection waits after its last change before its file is
+  /// rewritten. See [_scheduleCollectionSave].
+  final Duration collectionSaveDelay;
+
+  /// Collection results waiting to be written to disk, by collection key.
+  final Map<String, List<ColdStoreDocument>> _pendingSaves = {};
+
+  /// The timer for each entry in [_pendingSaves].
+  final Map<String, Timer> _saveTimers = {};
+
   /// Creates a new ColdStore instance.
   ///
   /// [firestore] - Optional custom Firestore instance. If not provided,
@@ -124,11 +136,16 @@ class ColdStore {
   ///
   /// [maxCacheSize] - Maximum cache size in bytes. Ignored if cacheSizeUnlimited is true.
   /// Defaults to 100MB.
+  ///
+  /// [collectionSaveDelay] - How long to wait after a collection changes
+  /// before rewriting its file, so a burst of changes is written once.
+  /// Defaults to 2 seconds.
   ColdStore({
     FirebaseFirestore? firestore,
     this.autoWatch = true,
     bool cacheSizeUnlimited = false,
     int? maxCacheSize,
+    this.collectionSaveDelay = const Duration(seconds: 2),
   })  : _firestore = firestore ?? FirebaseFirestore.instance,
         _cacheSizeUnlimited = cacheSizeUnlimited,
         _maxCacheSize = maxCacheSize ?? _defaultMaxCacheSize {
@@ -138,13 +155,23 @@ class ColdStore {
   /// Gets the storage key for a document reference.
   String _getDocumentKey(DocumentReference docRef) => docRef.path;
 
-  /// Gets the collection cache key
-  String _getCollectionKey(Query query) {
+  /// Gets the collection cache key.
+  ///
+  /// A [CollectionReference] uses its path. Any other query needs
+  /// [cacheKey] (usually the collection's path): Firestore's `Query` doesn't
+  /// expose its path, so ColdStore can't name it on its own. The query's
+  /// filters are added to the key, so different filters never share a cache.
+  ///
+  /// Throws [ArgumentError] for a query without a [cacheKey].
+  String _getCollectionKey(Query query, String? cacheKey) {
     if (query is CollectionReference) {
       return query.path;
     }
-    // For queries, include the filters in the cache key
-    return '${(query as dynamic).path}_${query.parameters.hashCode}';
+    if (cacheKey == null) {
+      throw ArgumentError.value(query, 'query',
+          'A filtered query needs a cacheKey, such as its collection path');
+    }
+    return stableQueryKey(cacheKey, query.parameters.toString());
   }
 
   /// Gets the base path for persistent storage.
@@ -160,10 +187,10 @@ class ColdStore {
     return File(path.join(basePath, '$sanitizedPath.json'));
   }
 
-  /// Gets the file handle for a collection's persistent storage
-  Future<File> _getCollectionFile(Query query) async {
+  /// Gets the file handle for the collection cached under [key].
+  Future<File> _getCollectionFile(String key) async {
     final basePath = await _localPath;
-    final sanitizedPath = _getCollectionKey(query).replaceAll('/', '_');
+    final sanitizedPath = key.replaceAll('/', '_');
     return File(path.join(basePath, 'collections', '$sanitizedPath.json'));
   }
 
@@ -336,11 +363,13 @@ class ColdStore {
 
   /// Saves collection data to persistent storage
   Future<void> _saveCollectionToFile(
-      Query query, List<ColdStoreDocument> docs) async {
+      String key, List<ColdStoreDocument> docs) async {
     if (_cacheSizeUnlimited || _currentCacheSize < _maxCacheSize) {
-      final file = await _getCollectionFile(query);
+      final file = await _getCollectionFile(key);
       await file.parent.create(recursive: true);
 
+      // Firestore types are converted here, on the main isolate; the slow
+      // part, encoding and writing, then runs in the background.
       final List<Map<String, dynamic>> serializedDocs = docs.map((doc) {
         return {
           'id': doc.id,
@@ -349,9 +378,8 @@ class ColdStore {
         };
       }).toList();
 
-      final jsonData = jsonEncode(serializedDocs);
-      await file.writeAsString(jsonData);
-      await _updateCacheSize(file.path, jsonData.length);
+      final length = await writeJsonInBackground(file.path, serializedDocs);
+      await _updateCacheSize(file.path, length);
     }
   }
 
@@ -369,12 +397,11 @@ class ColdStore {
   }
 
   /// Reads collection data from persistent storage
-  Future<List<ColdStoreDocument>?> _readCollectionFromFile(Query query) async {
+  Future<List<ColdStoreDocument>?> _readCollectionFromFile(String key) async {
     try {
-      final file = await _getCollectionFile(query);
+      final file = await _getCollectionFile(key);
       if (!await file.exists()) return null;
-      final contents = await file.readAsString();
-      final List<dynamic> data = jsonDecode(contents);
+      final data = await readJsonInBackground(file.path) as List<dynamic>;
 
       return data.map((docData) {
         final id = docData['id'] as String;
@@ -473,15 +500,20 @@ class ColdStore {
   ///
   /// // With query
   /// final activeUsers = await coldStore.getCollection(
-  ///   collectionRef.where('active', isEqualTo: true)
+  ///   collectionRef.where('active', isEqualTo: true),
+  ///   cacheKey: collectionRef.path,
   /// );
   /// ```
-  Future<ColdStoreQuerySnapshot> getCollection(Query query) async {
-    final key = _getCollectionKey(query);
+  ///
+  /// [cacheKey] is required for anything other than a plain collection;
+  /// see [watchCollection].
+  Future<ColdStoreQuerySnapshot> getCollection(Query query,
+      {String? cacheKey}) async {
+    final key = _getCollectionKey(query, cacheKey);
 
     // Start watching if auto-watch is enabled and not already watching
     if (autoWatch && !_watchedCollections.contains(key)) {
-      await watchCollection(query);
+      await watchCollection(query, cacheKey: cacheKey);
     }
 
     // 1. Check memory cache
@@ -490,7 +522,7 @@ class ColdStore {
     }
 
     // 2. Check persistent storage
-    final persistedData = await _readCollectionFromFile(query);
+    final persistedData = await _readCollectionFromFile(key);
     if (persistedData != null) {
       final snapshot = ColdStoreQuerySnapshot(docs: persistedData);
       _collectionCache[key] = snapshot;
@@ -498,7 +530,7 @@ class ColdStore {
       // Start watching even if we got data from cache
       if (autoWatch && !_watchedCollections.contains(key)) {
         // Don't await here since we already have cached data
-        watchCollection(query);
+        watchCollection(query, cacheKey: cacheKey);
       }
 
       return snapshot;
@@ -518,13 +550,15 @@ class ColdStore {
       }).toList();
 
       final snapshot = ColdStoreQuerySnapshot(docs: docs);
-      await _saveCollectionToFile(query, docs);
+      // Not awaited: the watcher's first snapshots usually carry the same
+      // data straight after, and they all share one delayed write.
+      _scheduleCollectionSave(key, docs);
       _collectionCache[key] = snapshot;
 
       // Start watching even after fresh Firestore fetch
       if (autoWatch && !_watchedCollections.contains(key)) {
         // Don't await here since we already have fresh data
-        watchCollection(query);
+        watchCollection(query, cacheKey: cacheKey);
       }
 
       return snapshot;
@@ -579,8 +613,12 @@ class ColdStore {
   /// await coldStore.watchCollection(collectionRef);
   /// // Changes will now be automatically cached
   /// ```
-  Future<void> watchCollection(Query query) async {
-    final key = _getCollectionKey(query);
+  ///
+  /// For a filtered query, pass [cacheKey] (usually the collection's path);
+  /// without it this throws [ArgumentError], since Firestore queries don't
+  /// expose their path.
+  Future<void> watchCollection(Query query, {String? cacheKey}) async {
+    final key = _getCollectionKey(query, cacheKey);
     if (_watchedCollections.contains(key)) return;
 
     final subscription = query.snapshots().listen((snapshot) async {
@@ -596,7 +634,7 @@ class ColdStore {
 
       final querySnapshot = ColdStoreQuerySnapshot(docs: docs);
       _collectionCache[key] = querySnapshot;
-      await _saveCollectionToFile(query, docs);
+      _scheduleCollectionSave(key, docs);
     });
 
     _collectionListeners[key] = subscription;
@@ -621,9 +659,45 @@ class ColdStore {
     }
   }
 
-  /// Stops watching a collection for changes.
-  Future<void> unwatchCollection(Query query) async {
-    final key = _getCollectionKey(query);
+  /// Queues [docs] to be written as [key]'s file after
+  /// [collectionSaveDelay]. A newer call for the same [key] replaces the
+  /// queued docs and restarts the wait, so a collection that changes often
+  /// (or the cache and server snapshots that arrive together on first
+  /// watch) is written once rather than every time.
+  void _scheduleCollectionSave(String key, List<ColdStoreDocument> docs) {
+    _pendingSaves[key] = docs;
+    _saveTimers[key]?.cancel();
+    _saveTimers[key] = Timer(collectionSaveDelay, () {
+      _flushCollectionSave(key);
+    });
+  }
+
+  /// Writes the queued docs for [key] now, if any are waiting.
+  Future<void> _flushCollectionSave(String key) async {
+    _saveTimers.remove(key)?.cancel();
+    final pending = _pendingSaves.remove(key);
+    if (pending == null) return;
+    try {
+      await _saveCollectionToFile(key, pending);
+    } catch (_) {
+      // A failed write only loses the disk copy: the memory cache still has
+      // the data, and the next change to the collection writes it again.
+    }
+  }
+
+  /// Stops waiting writes without saving them.
+  void _cancelPendingSaves() {
+    for (final timer in _saveTimers.values) {
+      timer.cancel();
+    }
+    _saveTimers.clear();
+    _pendingSaves.clear();
+  }
+
+  /// Stops watching a collection for changes. Pass the same [cacheKey] used
+  /// to watch it.
+  Future<void> unwatchCollection(Query query, {String? cacheKey}) async {
+    final key = _getCollectionKey(query, cacheKey);
     final subscription = _collectionListeners.remove(key);
     if (subscription != null) {
       await subscription.cancel();
@@ -654,6 +728,8 @@ class ColdStore {
         await file.delete();
       }
     } else {
+      // Drop queued writes too, or they would recreate files just cleared.
+      _cancelPendingSaves();
       _memoryCache.clear();
       _collectionCache.clear();
       final directory = Directory(await _localPath);
@@ -668,6 +744,7 @@ class ColdStore {
 
   /// Disposes of the ColdStore instance.
   ///
+  /// - Writes any collection changes still waiting to be saved
   /// - Cancels all document watchers
   /// - Clears memory cache
   ///
@@ -679,6 +756,11 @@ class ColdStore {
   /// await coldStore.dispose();
   /// ```
   Future<void> dispose() async {
+    // Save queued collection changes first so they aren't lost.
+    for (final key in _pendingSaves.keys.toList()) {
+      await _flushCollectionSave(key);
+    }
+
     // Clean up collection watchers
     for (final subscription in _collectionListeners.values) {
       await subscription.cancel();
@@ -753,8 +835,7 @@ class ColdStore {
     final result = <String, Map<String, dynamic>>{};
 
     for (final entry in _collectionCache.entries) {
-      final file =
-          await _getCollectionFile(entry.value.docs.first.reference.parent);
+      final file = await _getCollectionFile(entry.key);
       if (await file.exists()) {
         final stat = await file.stat();
         result[entry.key] = {

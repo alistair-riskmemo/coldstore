@@ -55,7 +55,8 @@ class _UserListPageState extends State<UserListPage> {
         query = query.where('active', isEqualTo: true);
       }
 
-      final snapshot = await _coldStore.getCollection(query);
+      final snapshot =
+          await _coldStore.getCollection(query, cacheKey: _usersRef.path);
       setState(() {
         _usersSnapshot = snapshot;
         _isLoading = false;
